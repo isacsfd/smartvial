@@ -57,7 +57,7 @@ _MAX_OPERACIONES_ESCRITURA = 200
 
 def _validar_operacion_escritura(operacion, empresa: str) -> str | None:
     """Devuelve el detalle del error o None si la operación es válida."""
-    if operacion.op in ("insert", "update"):
+    if operacion.op in ("insert", "update", "patch"):
         if not operacion.payload:
             return "El payload de la operación está vacío."
         if normalizar_clave("ID_EMPRESA") in {
@@ -383,7 +383,7 @@ def escribir_operaciones(
     invalidas = []
     for operacion in payload.operations:
         detalle = _validar_operacion_escritura(operacion, empresa)
-        if not detalle and operacion.op in ("insert", "update"):
+        if not detalle and operacion.op in ("insert", "update", "patch"):
             detalle = validar_payload(operacion.payload, settings)
         if detalle:
             invalidas.append(

@@ -41,7 +41,10 @@ class WriteOperationIn(BaseModel):
     """Operación de escritura idempotente sobre `operational_rows`."""
 
     operation_id: UUID
-    op: str = Field(pattern="^(insert|update|delete)$")
+    # `update` reemplaza el payload completo; `patch` fusiona SOLO las claves
+    # enviadas (las omitidas se conservan; `null` explícito sobrescribe) y
+    # exige `expected_revision`. JSON distingue omitido de null sin ambigüedad.
+    op: str = Field(pattern="^(insert|update|patch|delete)$")
     row_id: str = Field(min_length=1, max_length=256)
     expected_revision: Optional[int] = Field(default=None, ge=1)
     mode: Optional[str] = Field(default=None, pattern="^(soft)$")

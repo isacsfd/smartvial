@@ -344,7 +344,7 @@ class PostgresRepository:
                         continue
 
                     cur.execute(
-                        "SELECT revision, deleted_at FROM operational_rows "
+                        "SELECT revision, deleted_at, payload FROM operational_rows "
                         "WHERE sheet_name = %s AND company_id = %s AND row_id = %s",
                         (sheet_name, empresa, row_id),
                     )
@@ -416,6 +416,14 @@ class PostgresRepository:
                             registrar("conflict", 0, "La fila no existe.")
                             continue
 
+                    if op == "patch" and revision_esperada is None:
+                        registrar(
+                            "invalid",
+                            0,
+                            "patch requiere expected_revision.",
+                        )
+                        continue
+
                     revision_actual = 1 if actual is None else int(actual[0])
                     if revision_esperada is not None and int(revision_esperada) != revision_actual:
                         registrar(
@@ -427,20 +435,41 @@ class PostgresRepository:
 
                     revision = revision_actual + 1
 
-                    if op == "update":
+                    if op in ("update", "patch"):
+                        payload_final = payload
+                        if op == "patch":
+                            # Base: la fila operativa vigente o, si la fila nace
+                            # del snapshot, su payload histórico (fila única).
+                            if actual is not None:
+                                base = actual[2] if isinstance(actual[2], dict) else {}
+                            else:
+                                base = {}
+                                if bid_snapshot:
+                                    cur.execute(
+                                        "SELECT payload FROM legacy_sheet_rows "
+                                        "WHERE batch_id = %s AND sheet_name = %s "
+                                        "AND company_id = %s AND record_id = %s",
+                                        (bid_snapshot, sheet_name, empresa, row_id),
+                                    )
+                                    fila_snapshot = cur.fetchone()
+                                    if fila_snapshot and isinstance(fila_snapshot[0], dict):
+                                        base = fila_snapshot[0]
+                            payload_final = dict(base)
+                            payload_final.update(payload)
+
                         if actual is None:
                             cur.execute(
                                 "INSERT INTO operational_rows (sheet_name, company_id, "
                                 "row_id, payload, revision, updated_by) "
                                 "VALUES (%s, %s, %s, %s, %s, %s)",
-                                (sheet_name, empresa, row_id, Jsonb(payload), revision, "bridge"),
+                                (sheet_name, empresa, row_id, Jsonb(payload_final), revision, "bridge"),
                             )
                         else:
                             cur.execute(
                                 "UPDATE operational_rows SET payload = %s, revision = %s, "
                                 "updated_at = now() "
                                 "WHERE sheet_name = %s AND company_id = %s AND row_id = %s",
-                                (Jsonb(payload), revision, sheet_name, empresa, row_id),
+                                (Jsonb(payload_final), revision, sheet_name, empresa, row_id),
                             )
                         registrar("applied", revision)
                         aplicadas += 1

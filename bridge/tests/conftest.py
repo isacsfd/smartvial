@@ -301,18 +301,43 @@ class FakeRepository:
                 )
                 continue
 
+            if op == "patch" and esperada is None:
+                registrar("invalid", 0, "patch requiere expected_revision.")
+                continue
+
             revision = revision_actual + 1
+
+            payload_nuevo = operacion.get("payload") or {}
+            if op == "patch":
+                base = {}
+                if actual is not None:
+                    base = dict(actual.get("payload") or {})
+                else:
+                    bid = self._bid(None)
+                    for (b, s, _rn), f in self.rows.items():
+                        if (
+                            b == bid
+                            and s == sheet_name
+                            and str(f.get("company_id") or "").upper() == empresa
+                            and str(f.get("record_id") or "") == row_id
+                        ):
+                            base = dict(f.get("payload") or {})
+                            break
+                fusionado = dict(base)
+                fusionado.update(payload_nuevo)
+                payload_nuevo = fusionado
+
             if actual is None:
                 actual = {
-                    "payload": operacion.get("payload") or {},
+                    "payload": payload_nuevo,
                     "revision": revision,
-                    "deleted_at": None if op == "update" else "soft",
+                    "deleted_at": None if op in ("update", "patch") else "soft",
                 }
                 if op == "delete":
                     actual["payload"] = {}
                 self.operational[clave] = actual
-            elif op == "update":
-                actual["payload"] = operacion.get("payload") or {}
+            elif op in ("update", "patch"):
+                actual["payload"] = payload_nuevo
                 actual["revision"] = revision
             else:
                 actual["deleted_at"] = "soft"
