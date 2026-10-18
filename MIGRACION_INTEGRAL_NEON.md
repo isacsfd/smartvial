@@ -1,0 +1,159 @@
+# Migración integral SmartVial → Neon (estado y plan ejecutable)
+
+Rama `fase-c-test` (commit local `dfd5bef`, **sin push**). Versión local del
+puente: **0.6.0**. Servicio Render desplegado: **0.5.0** (intacto).
+
+> Honestidad de estado: **la migración NO está completa**. Todo lo verificado
+> aquí es con **fixtures/emulación**; **nada** está validado contra PostgreSQL
+> real, no hay despliegue de prueba y el **outbox de Apps Script todavía no
+> está conectado a los escritores GAS**.
+
+## 1. Arquitectura final y flujo de datos
+
+```
+Apps Script (frontend actual)
+  ├─ Auth/credenciales  ─────────────► Google Sheets (Empresas, Usuarios)   [SE CONSERVA]
+  ├─ Módulos operativos ──┐
+  │  (lecturas/escrituras)│
+  │                       ▼
+  │               LecturaPuenteNeon.js / EscrituraPuenteNeon.js (cliente HTTP)
+  │                       │  X-Bridge-Token
+  │                       ▼
+  │            FastAPI "smartvial-neon-bridge" (Render)
+  │              ├─ GET  /reads/{sheet}?company_id=        (unificada)
+  │              ├─ GET  /reads/{sheet}?scope=platform     (paginada)
+  │              ├─ GET  /summary/company/{company_id}
+  │              └─ POST /writes/{sheet}                   (idempotente)
+  │                       │
+  └─ Outbox (hoja OutboxNeon) ──► /writes (worker; PENDIENTE de conectar)
+                          │
+                          ▼
+                  Neon PostgreSQL
+                    ├─ legacy_sheet_rows   (snapshot importado; solo lectura)
+                    ├─ migration_batches   (lotes/validación/checksum)
+                    ├─ active_migration    (lote activo)
+                    ├─ operational_rows    (escrituras; fuente de verdad operativa)
+                    └─ write_log           (idempotencia/auditoría)
+```
+
+Vista lógica unificada: `legacy_sheet_rows` + `operational_rows` con clave
+`(sheet, company_id, row_id)` y precedencia operativa (ver §5).
+
+## 2. Matriz por módulo
+
+| Módulo | Lectura hoy | Escritura hoy | Destino | Estado |
+|---|---|---|---|---|
+| Login/sesión/permisos | Sheets `Empresas`/`Usuarios` | Sheets | Sheets (se conserva) | OK |
+| Vehículos, Conductores, Inspecciones, Mantenimientos, Siniestros, Actividades | Sheets (corte Neon vacío) | Sheets | Neon (0.6.0) | Implementado; **sin activar** |
+| PESV | Sheets | Sheets | Neon | **Resumen ya incluye agregados PESV**; lectura de módulo sin activar |
+| Documentos / EvaluacionesIA | Sheets (acotadas por empresa) | Sheets | Neon | Pendiente de carga+activación |
+| Fase 0 (`Diagnosticos`) / Paso 5 / Historial | Sheets | Sheets | Neon | Pendiente |
+| Paneles de plataforma | Sheets | — | `scope=platform` (0.6.0) | Implementado; sin validar |
+| Resumen operativo | Unificado (snapshot+operational) | — | Neon | Equivalencia GAS 12/12 (fixtures) |
+| Importador Sheets→Neon | Sheets | Neon (snapshot) | mantenido | OK |
+
+## 3. Archivos y decisiones técnicas
+
+- **Puente (0.6.0)**: `src/main.py` (rutas + límites + validación), `src/models.py`
+  (escrituras), `src/sheets.py` (`HOJAS_ESCRITURA`), `src/repository.py`
+  (`resumen_empresa`, `leer_filas_empresa/plataforma`, `aplicar_escrituras`),
+  `src/unified.py` (vista + paginación), `src/summary.py` (agregados + PESV).
+- **DDL aditivo**: `sql/fase_c_writes.sql` (`operational_rows`, `write_log`).
+- **Scripts**: `cargar_operational_rows.py` (dry-run/apply+reconciliación),
+  `auditoria_identidad.py`, `verificar_lote.py`, `smoke_endpoints.py`,
+  `validar_summary_gas.py/.mjs`.
+- **Tests**: 129 aprobadas, 2 de integración omitidas.
+- **Apps Script**: `S-Y-smartvial-copia` sincronizado con la copia de trabajo
+  (13/13 idénticos) y respaldo en `_respaldo_pre_migracion/` (excluido de clasp).
+
+Decisiones: composición en Python (probable sin BD; mover a SQL si crece);
+`operation_id` como idempotencia; solo `applied` entra a `write_log`
+(conflictos reintentables); identidad ambigua ⇒ solo lectura; PESV `nivel` se
+resuelve en GAS (Sheets), agregados en Neon.
+
+## 4. Esquema e importación
+
+Esquema snapshot: `migration_batches`, `legacy_sheet_rows` (batch_id, sheet_name,
+source_row_number, record_id, company_id, payload), `active_migration`.
+Esquema nuevas tablas: `operational_rows` (PK sheet,company,row_id; payload,
+revision, deleted_at), `write_log` (PK operation_id).
+Importación: DDL → carga idempotente (`ON CONFLICT DO NOTHING`, solo claves
+únicas) → reconciliación (`fuente_cargable` vs `destino`). **No importar
+contraseñas**: `Usuarios` está excluida en todas las rutas y scripts.
+
+## 5. Identidad, revisiones, outbox e idempotencia
+
+- Identidad: `record_id` (importador) / `row_id` (escrituras); sin IDs
+  arbitrarios; colisiones ⇒ solo lectura (se rechaza editar).
+- Revisiones: snapshot=1; primera edición=2; +1 sucesivo; borrado lógico oculta
+  y no resucita. `expected_revision` incorrecto ⇒ conflicto **sin** modificar
+  registro ni log.
+- Outbox: `encolarOperacionPuente_` / `drenarOutboxPuente_` implementados
+  (estados, intentos, errores, reintentos, aislamiento) pero **inertes**:
+  `SMARTVIAL_PG_WRITES_ENABLED` desactivado y **ningún escritor GAS los llama
+  aún** (pendiente de wiring por módulo).
+- Transición propuesta: Sheets sigue siendo fuente de verdad hasta el corte por
+  hoja; el outbox drena a Neon; se cambia la lectura por hoja **solo** cuando
+  reconciliación da 0 discrepancias (3 corridas). Nunca doble escritura
+  indefinida ni "guardado" sin confirmación de Neon tras el corte.
+
+## 6. Comandos ejecutados y resultados verificables
+
+```powershell
+cd C:\Users\USUARIO\Projects\smartvial\bridge
+python -m pytest                          # 129 passed, 2 skipped
+python scripts\validar_summary_gas.py     # EQUIVALENTE (12/12)
+python scripts\smoke_endpoints.py         # 200s + duplicate + Empresas 400
+python scripts\auditoria_identidad.py --desde-json <fixture>   # colisiones OK
+python scripts\cargar_operational_rows.py --batch-id c7e4582d-… --dsn <ficticio>  # guardián exit 2
+```
+Sincronización GAS: 13/13 idénticos; `clasp status` = 13 funcionales.
+
+## 7. Configuración requerida (sin secretos)
+
+- **Render (servicio de prueba, nuevo)**: `ENVIRONMENT=production`,
+  `PG_SSLMODE=verify-full`, `PG_SSLROOTCERT=certifi`, `NEON_DATABASE_URL` (DSN
+  de prueba), `BRIDGE_TOKEN` (nuevo). No tocar el servicio estable.
+- **Neon (aislado)**: proyecto/rama de prueba, aplicar `sql/fase_c_writes.sql`,
+  cargar snapshot de staging.
+- **Apps Script**: `SMARTVIAL_BRIDGE_URL`, `SMARTVIAL_BRIDGE_TOKEN` (de prueba),
+  `SMARTVIAL_PG_READS_ENABLED` y `SMARTVIAL_PG_WRITES_ENABLED` OFF hasta el corte.
+- **Local**: `SMARTVIAL_TEST_DSN` (única fuente autorizada para scripts),
+  `SMARTVIAL_PERMITIR_PRUEBA_REAL=1` (solo integración).
+
+## 8. Despliegue coordinado (sin ejecutar)
+
+1. Crear Neon aislado y aplicar DDL. 2. Cargar snapshot + reconciliar.
+3. Desplegar **servicio Render de prueba** con 0.6.0 (rama `fase-c-test`; se
+requiere confirmación para push). 4. Apuntar Apps Script de **prueba** (@26 o
+nueva versión) a ese servicio. 5. Activar lectura por hoja cuando reconcilie.
+6. Desplegar 0.6.0 al servicio estable **solo tras** validación completa.
+
+## 9. Corte, comprobación y reversión
+
+- Corte por hoja: `SMARTVIAL_PUENTE_LECTURA_ACTIVA.push("<hoja>")` tras 3
+  reconciliaciones limpias.
+- Comprobación: lecturas empresa/plataforma/summary coherentes + escritura de
+  prueba reflejada + reinicio del servicio (persistencia).
+- Reversión: quitar la hoja de la lista (lecturas vuelven a Sheets), el outbox
+  conserva las operaciones pendientes; no se pierden escrituras confirmadas en
+  `operational_rows`. Rollback de despliegue: repuntar a la versión anterior.
+
+## 10. Bloqueos (requieren infraestructura/credenciales/autorización)
+
+1. DSN de prueba autorizado + confirmación de branching del plan Neon.
+2. Servicio Render de prueba y autorización de push de `fase-c-test`.
+3. Autorización expresa para aplicar DDL y cargar datos.
+4. **Wiring del outbox en los escritores GAS** (implementación pendiente).
+5. Validación real contra PostgreSQL (suite de integración lista, omitida).
+
+## 11. Criterios objetivos para declarar la migración terminada
+
+1. Todas las hojas operativas con lectura vía puente y **0 reconciliaciones
+   discrepantes** durante 3 corridas por hoja.
+2. Escrituras GAS pasando por outbox con confirmación de Neon antes de mostrar
+   "guardado"; cero rutas que escriban solo en Sheets (fuera de auth).
+3. `Empresas`/`Usuarios` solo para autenticación.
+4. Integración PostgreSQL en verde (129 + integración) y equivalencia GAS vigente.
+5. Corte verificado, persistencia tras reinicio y reversión documentada probada.
+6. PESV completo (agregados + nivel) consistente entre lecturas y resumen.
