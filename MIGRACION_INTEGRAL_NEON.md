@@ -213,6 +213,9 @@ revisión humana); Sheets conserva el dato aunque Neon no confirme.
 | **Integrado y probado (fixtures)** | Inspecciones, Mantenimientos, Siniestros (vía `guardarRegistroOperacion_`) | Persistencia (7 pruebas) + **propagación `sincronizacion` en las tres respuestas** (contrato de retorno intacto; pruebas estáticas 33/33 en total). La mecánica disabled/confirmed/rejected/pending está probada en el helper y en Vehículos |
 | **Parcial (depende de Sheets)** | Conductores, Actividades, Documentos, EvaluacionesIA, PESV, Fase 0, Paso 5, Diagnósticos | Escritores localizados; requieren mapear `datos`→headers para payload antes de conectar (no se fuerza contrato incompatible) |
 | **Dependiente de Sheets por diseño** | `Empresas`, `Usuarios` (auth), paneles de plataforma | Excluidos del CRUD del puente; permanecen en Sheets |
+| **Registro de mapeos (nuevo)** | Tabla completa por escritor, encabezados reales, estados MAPEADO/PARCIAL/BLOQUEADO y ejemplos de payload | Ver `bridge/MAPEOS_ESCRITURAS_OPERATIVAS.md` |
+| **Historial (decisión)** | Auditoría append-only: fuera del corte inicial, migración posterior con `row_id=ID_EVENTO` idempotente | Impacto documentado en MAPEOS (§Historial) |
+| **Lote (compuestas)** | Contrato existente ya soporta N operaciones con resultado individual; reanudación = reenviar lote (duplicados seguros); **sin atomicidad entre operaciones** | Sin cambios de esquema; ver MAPEOS (§Contrato de lote) |
 | **Operaciones compuestas pendientes** | Paso 5 (`crearNuevaVersionPaso5`, `consolidarPaso5Diagnostico`, lotes de colaboradores), Fase 0 (`guardarRespuestasFase0Lote_`), Documentos (`marcarVersionesPrevias_`) | Escriben varias filas/hojas; requieren lote multi-operación y flujo recuperable (parciales registrados por operación) |
 | **Requiere PostgreSQL real** | Todas las anteriores | La suite de integración sigue omitida sin DSN autorizado; nada validado contra Neon real |
 
