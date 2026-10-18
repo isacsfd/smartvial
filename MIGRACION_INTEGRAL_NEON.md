@@ -205,6 +205,21 @@ revisión humana); Sheets conserva el dato aunque Neon no confirme.
 - [ ] Login/permisos verificados con la versión de prueba.
 - [ ] Reversión probada en la base aislada.
 
+## 11.ter Matriz de integración de escritores (esta iteración)
+
+| Estado | Módulo | Evidencia / nota |
+|---|---|---|
+| **Integrado y probado (fixtures)** | Vehículos (`guardarVehiculo`) | `escritura_integracion.test.mjs`: disabled/confirmed/rejected/pending/reintento/update |
+| **Integrado a nivel de persistencia; propagación pendiente** | Inspecciones, Mantenimientos, Siniestros (vía `guardarRegistroOperacion_`) | 7 pruebas nuevas: id intacto, op insert/update, empresa de sesión, confirmed y pending+outbox. Falta anexar `sincronizacion` en las respuestas de `guardarInspeccion/Mantenimiento/Siniestro` (el resultado queda en `SMARTVIAL_ULTIMA_SINCRONIZACION_`) |
+| **Parcial (depende de Sheets)** | Conductores, Actividades, Documentos, EvaluacionesIA, PESV, Fase 0, Paso 5, Diagnósticos | Escritores localizados; requieren mapear `datos`→headers para payload antes de conectar (no se fuerza contrato incompatible) |
+| **Dependiente de Sheets por diseño** | `Empresas`, `Usuarios` (auth), paneles de plataforma | Excluidos del CRUD del puente; permanecen en Sheets |
+| **Operaciones compuestas pendientes** | Paso 5 (`crearNuevaVersionPaso5`, `consolidarPaso5Diagnostico`, lotes de colaboradores), Fase 0 (`guardarRespuestasFase0Lote_`), Documentos (`marcarVersionesPrevias_`) | Escriben varias filas/hojas; requieren lote multi-operación y flujo recuperable (parciales registrados por operación) |
+| **Requiere PostgreSQL real** | Todas las anteriores | La suite de integración sigue omitida sin DSN autorizado; nada validado contra Neon real |
+
+Reglas respetadas: interruptor de escrituras **OFF** por defecto (producción intacta);
+`Empresas`/`Usuarios` fuera del CRUD; empresa tomada de la sesión (no del cliente);
+un rechazo nunca se presenta como confirmado; reintentos con el mismo `operation_id`.
+
 ## 11. Criterios objetivos para declarar la migración terminada
 
 1. Todas las hojas operativas con lectura vía puente y **0 reconciliaciones
