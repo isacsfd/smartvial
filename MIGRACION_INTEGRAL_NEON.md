@@ -233,3 +233,38 @@ un rechazo nunca se presenta como confirmado; reintentos con el mismo `operation
 4. Integración PostgreSQL en verde (129 + integración) y equivalencia GAS vigente.
 5. Corte verificado, persistencia tras reinicio y reversión documentada probada.
 6. PESV completo (agregados + nivel) consistente entre lecturas y resumen.
+
+## Fase 0 — identidad determinista de `Diagnosticos` (diseñada y probada; NO aplicada)
+
+Contrato propuesto (especificación ejecutable en `bridge/src/identity_fase0.py`,
+pruebas en `bridge/tests/test_identidad_fase0.py`, 10/10):
+
+- `TIPO=INICIAL`      -> `record_id = ID_DIAGNOSTICO` (cabecera).
+- `TIPO=INICIAL_ITEM` -> `record_id = ID_DIAGNOSTICO:CODIGO_CRITERIO` (hijo).
+- Transformación **determinista e idempotente**; no se generan identificadores
+  aleatorios ni se infiere identidad por posición.
+- Se **rechazan para escritura** (quedan solo lectura) las filas con identidad
+  incompleta (`ID_DIAGNOSTICO` ausente; `CODIGO_CRITERIO` ausente/vacío en
+  ítems), empresa ausente o `TIPO` desconocido; el motivo se reporta.
+- Las **colisiones** de la clave resultante se reportan; nunca se resuelven
+  automáticamente.
+- Clave lógica única por `(sheet_name, company_id, row_id)`.
+- Las demás hojas mantienen su contrato actual.
+
+Incompatibilidad encontrada: el importador actual asigna `record_id =
+ID_DIAGNOSTICO` a **todas** las filas de `Diagnosticos` (cabecera e ítems
+comparten valor) -> `row_id` no único; el `patch` de cabecera sería rechazado
+como ambiguo y el `insert` colisionaría con la PK.
+
+Reconciliación PENDIENTE (nada de esto se ha ejecutado):
+
+1. Modificar el importador para aplicar la regla por `TIPO`.
+2. Crear un lote nuevo exclusivo para `Diagnosticos` (nunca reescribir lotes
+   históricos ni tocar `active_migration`).
+3. Importar/reconciliar esa hoja y verificar unicidad, conteos y rechazadas.
+4. Comparar contra `operational_rows` (posibles conflictos con escrituras ya
+   existentes deben resolverse manualmente).
+5. Validar con PostgreSQL real (hoy no existe; todo lo probado son fixtures).
+
+Los adaptadores GAS de Fase 0 NO están integrados y no deben integrarse hasta
+completar 1-5.
