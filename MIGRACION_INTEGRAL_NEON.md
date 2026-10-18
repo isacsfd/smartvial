@@ -147,6 +147,64 @@ nueva versión) a ese servicio. 5. Activar lectura por hoja cuando reconcilie.
 4. **Wiring del outbox en los escritores GAS** (implementación pendiente).
 5. Validación real contra PostgreSQL (suite de integración lista, omitida).
 
+## 11.bis Integración operativa de escrituras (esta iteración)
+
+### Contrato de confirmación (única estrategia de consistencia)
+
+`sincronizarEscrituraOperativa_(hoja, empresa, op, rowId, payload)` en
+`EscrituraPuenteNeon.js`, invocado por el escritor **después** de guardar en
+Sheets (fuente de verdad durante la transición):
+
+| Resultado | Cuándo | Qué hace | Qué ve el usuario |
+|---|---|---|---|
+| `disabled` | interruptor OFF (producción actual) | nada | comportamiento actual |
+| `confirmed` | `/writes` → applied/duplicate | no encola | "guardado" (Sheets+Neon) |
+| `rejected` | conflict/invalid | **no encola** | detalle del conflicto (revisión) |
+| `pending` | red caída / 5xx / 404/405/501 | encola con el **mismo `operation_id`** | "guardado en Sheets; sincronización pendiente" |
+
+Reglas: nunca se declara guardado en Neon sin confirmación; el reintento es
+idempotente (mismo `operation_id`); un conflicto no se encola (requiere
+revisión humana); Sheets conserva el dato aunque Neon no confirme.
+
+### Escritores integrados
+
+- **Vehículos** (`guardarVehiculo`, Operacion.js): referencia completa —
+  insert/update derivados (`id` presente ⇒ update), payload normalizado
+  (`ESTADO`/fechas como los usa el mapper), `sincronizacion` en la respuesta.
+  Pruebas: `escritura_integracion.test.mjs` **17/17** (disabled, confirmed,
+  rejected, pending+reintento idempotente, insert vs update).
+
+### Escritores pendientes (mismo patrón, inventario)
+
+| Módulo | Funciones a conectar |
+|---|---|
+| Conductores | `guardarConductor` |
+| Actividades | `guardarActividad` |
+| Documentos / EvaluacionesIA | `registrarDocumento_`, `actualizarDocumento_`, `guardarEvaluacionIA_` |
+| Paso 5 | `guardarGeneralPaso5`, `guardarLineaBasePaso5`, `guardarEmergenciasPaso5`, `guardarContratistaPaso5`, `guardarColaboradorPaso5`, `guardarRutaPaso5`, `guardarDetalleVehiculoPaso5`, `consolidarPaso5Diagnostico` |
+| Fase 0 | `guardarCaracterizacionFase0`, `guardarEvaluacionFase0`, `guardarRespuestasFase0Lote_` |
+| PESV | `guardarPasoPESV`, `inicializarPESVEmpresa_` |
+| Inspecciones / Mantenimientos / Siniestros | `guardarRegistroOperacion_` (variantes) |
+| Historial | `registrarHistorial_` (append-only; evaluar si se refleja) |
+
+### Corte de lecturas (por hoja, sin excepciones ocultas)
+
+1. Reconciliación de la hoja: 3 corridas con 0 discrepancias.
+2. Escritores de esa hoja ya integrados (tabla anterior) y probados.
+3. Activar en `SMARTVIAL_PUENTE_LECTURA_ACTIVA.push("<hoja>")`.
+4. Reversión: quitar la hoja (lecturas vuelven a Sheets) — `operational_rows`
+   conserva lo confirmado y el outbox lo pendiente.
+
+### Verificación mínima antes de desplegar
+
+- [ ] DSN de prueba autorizado + base aislada creada y DDL aplicado.
+- [ ] Carga + reconciliación 0 discrepancias (por hoja/empresa).
+- [ ] `pytest` (129+2) y `validar_summary_gas` (12/12) en verde.
+- [ ] `escritura_integracion` y `escritura_puente` en verde.
+- [ ] Escritores conectados de las hojas a cortar.
+- [ ] Login/permisos verificados con la versión de prueba.
+- [ ] Reversión probada en la base aislada.
+
 ## 11. Criterios objetivos para declarar la migración terminada
 
 1. Todas las hojas operativas con lectura vía puente y **0 reconciliaciones
