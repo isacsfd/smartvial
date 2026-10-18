@@ -28,6 +28,21 @@ HOJAS_PERMITIDAS = (
 
 _HOJAS_PERMITIDAS_SET = frozenset(HOJAS_PERMITIDAS)
 
+# Hojas admitidas por `POST /writes`: operativas, sin `Empresas` (paneles de
+# plataforma en Sheets) y sin `Usuarios` (autenticación).
+HOJAS_ESCRITURA = tuple(
+    hoja for hoja in HOJAS_PERMITIDAS if hoja not in (HOJA_EXCLUIDA, HOJA_EMPRESAS)
+)
+
+_HOJAS_ESCRITURA_SET = frozenset(HOJAS_ESCRITURA)
+
+
+def es_hoja_escritura(nombre: str) -> bool:
+    """Coincidencia exacta con la lista blanca de escritura."""
+    if es_usuarios(nombre):
+        return False
+    return str(nombre).strip() in _HOJAS_ESCRITURA_SET
+
 
 def es_usuarios(nombre: str) -> bool:
     return str(nombre).strip().casefold() == HOJA_EXCLUIDA.casefold()

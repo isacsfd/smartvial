@@ -88,27 +88,20 @@ class FakeRepository:
         return resultado
 
     def leer_filas_empresa(self, sheet_name, company_id, batch_id=None):
-        bid = str(batch_id) if batch_id is not None else self.active_batch
-        if bid is None:
-            raise NoActiveMigration("No hay un lote activo.")
-        if bid not in self.batches:
-            raise BatchNotFound("no existe")
+        from src.unified import vista_unificada
+
+        bid = self._bid(batch_id)
         empresa = str(company_id).upper()
-        filas = [
-            {
-                "source_row_number": int(rn),
-                "payload": fila["payload"],
-            }
-            for (b, s, rn), fila in self.rows.items()
-            if b == bid
-            and s == sheet_name
-            and str(fila.get("company_id") or "").upper() == empresa
-        ]
-        filas.sort(key=lambda x: x["source_row_number"])
+        filas = vista_unificada(
+            self._snapshot_filas(bid, sheet_name, empresa),
+            self._operativas_filas(sheet_name, empresa),
+            empresa,
+        )
         return {
             "batch_id": bid,
             "sheet_name": sheet_name,
             "company_id": empresa,
+            "vista": "unificada",
             "rows": filas,
         }
 
@@ -117,6 +110,222 @@ class FakeRepository:
             raise BatchNotFound("no existe")
         if self.batches[bid]["status"] not in ("running", "failed"):
             raise BatchConflict("no admite " + para)
+
+    # --- Fase C: resumen, plataforma y escrituras ---
+
+    def _bid(self, batch_id):
+        bid = str(batch_id) if batch_id is not None else self.active_batch
+        if bid is None:
+            raise NoActiveMigration("No hay un lote activo.")
+        if bid not in self.batches:
+            raise BatchNotFound("no existe")
+        return bid
+
+    def _snapshot_filas(self, bid, sheet_name, empresa=None):
+        filas = []
+        for (b, s, rn), fila in self.rows.items():
+            if b != bid or s != sheet_name:
+                continue
+            emp = str(fila.get("company_id") or "").upper()
+            if empresa and emp != empresa:
+                continue
+            filas.append(
+                {
+                    "company_id": emp,
+                    "source_row_number": int(rn),
+                    "record_id": fila.get("record_id"),
+                    "payload": fila.get("payload") or {},
+                }
+            )
+        return filas
+
+    def _operativas_filas(self, sheet_name, empresa=None):
+        filas = []
+        for (s, emp, row_id), fila in getattr(self, "operational", {}).items():
+            if s != sheet_name:
+                continue
+            if empresa and emp != empresa:
+                continue
+            filas.append(
+                {
+                    "company_id": emp,
+                    "row_id": row_id,
+                    "payload": fila.get("payload") or {},
+                    "revision": fila.get("revision", 1),
+                    "deleted_at": fila.get("deleted_at"),
+                }
+            )
+        return filas
+
+    def resumen_empresa(self, company_id, batch_id=None):
+        from src.summary import hoy_utc, resumir_empresa
+        from src.unified import vista_unificada
+
+        bid = self._bid(batch_id)
+        empresa = str(company_id).upper()
+        hojas = ("Vehiculos", "Conductores", "Inspecciones", "Mantenimientos",
+                 "Siniestros", "Actividades", "PESV")
+        por_hoja = {h: [] for h in hojas}
+        for hoja in hojas:
+            vista = vista_unificada(
+                self._snapshot_filas(bid, hoja, empresa),
+                self._operativas_filas(hoja, empresa),
+                empresa,
+            )
+            por_hoja[hoja] = [fila["payload"] for fila in vista]
+        agregados = resumir_empresa(por_hoja, hoy_utc())
+        return {
+            "batch_id": bid,
+            "company_id": empresa,
+            "vista": "unificada",
+            "escrituras_reflejadas": True,
+            "batch_status": self.batches[bid]["status"],
+            "imported_at_max": None,
+            "fecha_corte": hoy_utc().isoformat(),
+            **agregados,
+        }
+
+    def leer_filas_plataforma(self, sheet_name, batch_id=None, limite=100, offset=0):
+        from src.unified import paginar, vista_unificada
+
+        bid = self._bid(batch_id)
+        filas = vista_unificada(
+            self._snapshot_filas(bid, sheet_name),
+            self._operativas_filas(sheet_name),
+        )
+        filas.sort(
+            key=lambda f: (
+                f["company_id"],
+                0 if f["origin"] == "snapshot" else 1,
+                int(f["source_row_number"] or 0),
+                str(f["row_id"] or ""),
+            )
+        )
+        pagina = paginar(filas, offset, limite)
+        return {
+            "batch_id": bid,
+            "sheet_name": sheet_name,
+            "scope": "platform",
+            "vista": "unificada",
+            "limit": int(limite),
+            "offset": int(offset),
+            **pagina,
+        }
+
+    def aplicar_escrituras(self, sheet_name, company_id, operaciones):
+        empresa = str(company_id).upper()
+        if not hasattr(self, "operational"):
+            self.operational = {}
+            self.write_log = {}
+        resultados = []
+        aplicadas = 0
+        for operacion in operaciones:
+            operation_id = str(operacion["operation_id"])
+            row_id = str(operacion["row_id"])
+            op = str(operacion["op"])
+            clave = (sheet_name, empresa, row_id)
+            actual = self.operational.get(clave)
+
+            if operation_id in self.write_log:
+                previa = self.write_log[operation_id]
+                resultados.append({
+                    "operation_id": operation_id,
+                    "status": "duplicate",
+                    "revision": previa["revision"],
+                })
+                continue
+
+            def registrar(status, revision, detalle=""):
+                # Solo las aplicadas entran al log (conflictos reintentables).
+                if status == "applied":
+                    self.write_log[operation_id] = {"revision": revision, "status": status}
+                resultado = {
+                    "operation_id": operation_id,
+                    "status": status,
+                    "revision": revision,
+                }
+                if detalle:
+                    resultado["detail"] = detalle
+                resultados.append(resultado)
+
+            if op == "insert":
+                if actual is not None and actual.get("deleted_at") is None:
+                    registrar("conflict", int(actual["revision"]), "La fila ya existe.")
+                    continue
+                revision = (int(actual["revision"]) + 1) if actual else 1
+                self.operational[clave] = {
+                    "payload": operacion.get("payload") or {},
+                    "revision": revision,
+                    "deleted_at": None,
+                }
+                registrar("applied", revision)
+                aplicadas += 1
+                continue
+
+            en_snapshot = False
+            if actual is None or actual.get("deleted_at") is not None:
+                # Registro histórico del snapshot editado por primera vez.
+                try:
+                    bid = self._bid(None)
+                except (NoActiveMigration, BatchNotFound):
+                    bid = None
+                coincidencias = 0
+                if bid is not None:
+                    coincidencias = sum(
+                        1
+                        for (b, s, _rn), f in self.rows.items()
+                        if b == bid
+                        and s == sheet_name
+                        and str(f.get("company_id") or "").upper() == empresa
+                        and str(f.get("record_id") or "") == row_id
+                    )
+                if coincidencias > 1:
+                    registrar(
+                        "conflict",
+                        0,
+                        "Identificador ambiguo en el snapshot (duplicado): solo lectura.",
+                    )
+                    continue
+                en_snapshot = coincidencias == 1
+                if not en_snapshot:
+                    registrar("conflict", 0, "La fila no existe.")
+                    continue
+
+            revision_actual = 1 if actual is None else int(actual["revision"])
+            esperada = operacion.get("expected_revision")
+            if esperada is not None and int(esperada) != revision_actual:
+                registrar(
+                    "conflict",
+                    revision_actual,
+                    f"revision {revision_actual} != {int(esperada)}",
+                )
+                continue
+
+            revision = revision_actual + 1
+            if actual is None:
+                actual = {
+                    "payload": operacion.get("payload") or {},
+                    "revision": revision,
+                    "deleted_at": None if op == "update" else "soft",
+                }
+                if op == "delete":
+                    actual["payload"] = {}
+                self.operational[clave] = actual
+            elif op == "update":
+                actual["payload"] = operacion.get("payload") or {}
+                actual["revision"] = revision
+            else:
+                actual["deleted_at"] = "soft"
+                actual["revision"] = revision
+            registrar("applied", revision)
+            aplicadas += 1
+
+        return {
+            "sheet_name": sheet_name,
+            "company_id": empresa,
+            "applied": aplicadas,
+            "results": resultados,
+        }
 
     def insertar_filas(self, batch_id, sheet_name, filas):
         bid = str(batch_id)

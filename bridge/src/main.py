@@ -23,7 +23,13 @@ from fastapi.responses import JSONResponse
 
 from .body_limit import LimiteCuerpoMiddleware
 from .config import Settings, cargar_settings, construir_dsn, docs_habilitados
-from .models import BatchRequest, FinalizeRequest, RowsRequest, validar_payload
+from .models import (
+    BatchRequest,
+    FinalizeRequest,
+    RowsRequest,
+    WritesRequest,
+    validar_payload,
+)
 from .neon import comprobar_conexion_neon
 from .repository import (
     BatchConflict,
@@ -33,15 +39,38 @@ from .repository import (
     PostgresRepository,
 )
 from .security import get_settings, requerir_token
-from .sheets import es_empresas, es_hoja_permitida, es_usuarios
+from .sheets import es_empresas, es_hoja_escritura, es_hoja_permitida, es_usuarios
+from .summary import normalizar_clave
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("smartvial.bridge")
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 # Tope de filas de muestra para la lectura de diagnóstico (metadatos).
 _MAX_FILAS_DIAGNOSTICO = 100
+
+# Límites de las rutas nuevas (Fase C).
+_MAX_LECTURA_PLATAFORMA = 500
+_MAX_OPERACIONES_ESCRITURA = 200
+
+
+def _validar_operacion_escritura(operacion, empresa: str) -> str | None:
+    """Devuelve el detalle del error o None si la operación es válida."""
+    if operacion.op in ("insert", "update"):
+        if not operacion.payload:
+            return "El payload de la operación está vacío."
+        if normalizar_clave("ID_EMPRESA") in {
+            normalizar_clave(k) for k in operacion.payload.keys()
+        }:
+            valor = ""
+            for clave, dato in operacion.payload.items():
+                if normalizar_clave(clave) == normalizar_clave("ID_EMPRESA"):
+                    valor = str(dato or "").strip().upper()
+                    break
+            if valor and valor != empresa:
+                return "La fila no pertenece a la empresa indicada."
+    return None
 
 # Estado de la última comprobación de Neon (sin secretos). Se expone en /health
 # como sonda de preparación; no contiene host, usuario ni credenciales.
@@ -231,13 +260,21 @@ def leer_filas_lote(
 @app.get("/reads/{sheet_name}", dependencies=[Depends(requerir_token)])
 def leer_filas_empresa(
     sheet_name: str,
-    company_id: str,
+    company_id: str | None = None,
     batch_id: UUID | None = None,
+    scope: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
     repo: PostgresRepository = Depends(get_repo),
 ):
     # Lectura operativa autenticada. Usa el lote activo (`active_migration`);
     # `batch_id` permite pruebas de solo lectura sin activarlo. Mantiene el
     # filtro por empresa, el orden por fila y las hojas autorizadas.
+    #
+    # `scope=platform` habilita la lectura paginada multiempresa para los
+    # paneles administrativos; la autorización por rol se valida en Apps
+    # Script antes de llamar. Sin `scope`, esta ruta NUNCA devuelve datos de
+    # otras empresas.
     if (
         es_usuarios(sheet_name)
         or es_empresas(sheet_name)
@@ -245,7 +282,29 @@ def leer_filas_empresa(
     ):
         raise HTTPException(status_code=400, detail="Hoja no permitida.")
 
-    empresa = company_id.strip().upper()
+    if scope == "platform":
+        if limit < 1 or limit > _MAX_LECTURA_PLATAFORMA:
+            raise HTTPException(status_code=422, detail="limit fuera de rango.")
+        if offset < 0:
+            raise HTTPException(status_code=422, detail="offset fuera de rango.")
+        try:
+            return repo.leer_filas_plataforma(sheet_name, batch_id, limit, offset)
+        except BatchNotFound:
+            raise HTTPException(status_code=404, detail="El lote no existe.")
+        except NoActiveMigration:
+            raise HTTPException(
+                status_code=409, detail="No hay un lote activo para lectura."
+            )
+        except Exception:
+            logger.exception("Fallo al leer filas de plataforma.")
+            raise HTTPException(
+                status_code=503, detail="No se pudieron leer las filas."
+            )
+
+    if scope is not None and scope != "platform":
+        raise HTTPException(status_code=422, detail="scope no válido.")
+
+    empresa = str(company_id or "").strip().upper()
     if not empresa:
         raise HTTPException(status_code=422, detail="company_id es obligatorio.")
 
@@ -261,6 +320,101 @@ def leer_filas_empresa(
     except Exception:
         logger.exception("Fallo al leer filas operativas.")
         raise HTTPException(status_code=503, detail="No se pudieron leer las filas.")
+
+
+@app.get("/summary/company/{company_id}", dependencies=[Depends(requerir_token)])
+def resumen_empresa(
+    company_id: str,
+    batch_id: UUID | None = None,
+    repo: PostgresRepository = Depends(get_repo),
+):
+    # Indicadores mínimos del dashboard para una empresa. Lee únicamente el
+    # snapshot y lo declara como tal (`snapshot: true`,
+    # `escrituras_reflejadas: false`): no asume que las escrituras de Sheets
+    # ya estén en Neon.
+    empresa = str(company_id or "").strip().upper()
+    if not empresa:
+        raise HTTPException(status_code=422, detail="company_id es obligatorio.")
+
+    try:
+        return repo.resumen_empresa(empresa, batch_id)
+    except BatchNotFound:
+        raise HTTPException(status_code=404, detail="El lote no existe.")
+    except NoActiveMigration:
+        raise HTTPException(
+            status_code=409, detail="No hay un lote activo para lectura."
+        )
+    except Exception:
+        logger.exception("Fallo al calcular el resumen de la empresa.")
+        raise HTTPException(
+            status_code=503, detail="No se pudo calcular el resumen."
+        )
+
+
+@app.post("/writes/{sheet_name}", dependencies=[Depends(requerir_token)])
+def escribir_operaciones(
+    sheet_name: str,
+    payload: WritesRequest,
+    repo: PostgresRepository = Depends(get_repo),
+    settings: Settings = Depends(get_settings),
+):
+    # Escrituras idempotentes sobre `operational_rows` (tablas aditivas).
+    # No usa el snapshot ni `active_migration`; no activa doble escritura:
+    # Apps Script decide cuándo llamar a esta ruta.
+    if (
+        es_usuarios(sheet_name)
+        or es_empresas(sheet_name)
+        or not es_hoja_escritura(sheet_name)
+    ):
+        raise HTTPException(
+            status_code=400, detail="Hoja no permitida para escritura."
+        )
+
+    empresa = str(payload.company_id or "").strip().upper()
+    if not empresa:
+        raise HTTPException(status_code=422, detail="company_id es obligatorio.")
+
+    if len(payload.operations) > _MAX_OPERACIONES_ESCRITURA:
+        raise HTTPException(
+            status_code=413, detail="Demasiadas operaciones en la solicitud."
+        )
+
+    validas = []
+    invalidas = []
+    for operacion in payload.operations:
+        detalle = _validar_operacion_escritura(operacion, empresa)
+        if not detalle and operacion.op in ("insert", "update"):
+            detalle = validar_payload(operacion.payload, settings)
+        if detalle:
+            invalidas.append(
+                {
+                    "operation_id": str(operacion.operation_id),
+                    "status": "invalid",
+                    "detail": detalle,
+                }
+            )
+        else:
+            validas.append(operacion.model_dump(mode="json"))
+
+    try:
+        resultado = (
+            repo.aplicar_escrituras(sheet_name, empresa, validas)
+            if validas
+            else {"sheet_name": sheet_name, "company_id": empresa, "applied": 0, "results": []}
+        )
+    except Exception:
+        logger.exception("Fallo al aplicar escrituras.")
+        raise HTTPException(
+            status_code=503, detail="No se pudieron aplicar las escrituras."
+        )
+
+    por_id = {r["operation_id"]: r for r in resultado.get("results", [])}
+    for invalida in invalidas:
+        por_id[invalida["operation_id"]] = invalida
+    resultado["results"] = [
+        por_id[str(op.operation_id)] for op in payload.operations
+    ]
+    return resultado
 
 
 @app.post("/import/rows", dependencies=[Depends(requerir_token)])

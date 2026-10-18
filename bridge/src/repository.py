@@ -15,6 +15,8 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from .sheets import HOJAS_PERMITIDAS
+from .summary import hoy_utc, resumir_empresa
+from .unified import paginar, vista_unificada
 
 _HOJAS_PERMITIDAS_SET = frozenset(HOJAS_PERMITIDAS)
 
@@ -163,43 +165,311 @@ class PostgresRepository:
                     resultado["filas"] = filas
                 return resultado
 
+    def _filas_snapshot(
+        self, cur, bid: str, sheet_name: str, company_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        consulta = (
+            "SELECT company_id, source_row_number, record_id, payload "
+            "FROM legacy_sheet_rows WHERE batch_id = %s AND sheet_name = %s"
+        )
+        parametros: list[Any] = [bid, sheet_name]
+        if company_id:
+            consulta += " AND company_id = %s"
+            parametros.append(company_id)
+        consulta += " ORDER BY company_id, source_row_number"
+        cur.execute(consulta, parametros)
+        return [
+            {
+                "company_id": str(empresa or ""),
+                "source_row_number": int(numero),
+                "record_id": registro,
+                "payload": payload if isinstance(payload, dict) else {},
+            }
+            for empresa, numero, registro, payload in cur.fetchall()
+        ]
+
+    def _filas_operativas(
+        self, cur, sheet_name: str, company_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        consulta = (
+            "SELECT company_id, row_id, payload, revision, deleted_at "
+            "FROM operational_rows WHERE sheet_name = %s"
+        )
+        parametros: list[Any] = [sheet_name]
+        if company_id:
+            consulta += " AND company_id = %s"
+            parametros.append(company_id)
+        cur.execute(consulta, parametros)
+        return [
+            {
+                "company_id": str(empresa or ""),
+                "row_id": str(registro or ""),
+                "payload": payload if isinstance(payload, dict) else {},
+                "revision": int(revision or 1),
+                "deleted_at": borrado,
+            }
+            for empresa, registro, payload, revision, borrado in cur.fetchall()
+        ]
+
     def leer_filas_empresa(
         self, sheet_name: str, company_id: str, batch_id=None
     ) -> dict[str, Any]:
-        """Lectura operativa de una hoja/empresa en el lote activo o indicado.
+        """Lectura operativa unificada de una hoja/empresa.
 
-        Solo lectura. Si no hay lote activo, lanza `NoActiveMigration` en vez
-        de devolver una lista vacía (no se ocultan fallos como datos vacíos).
+        Combina el snapshot y las escrituras (`operational_rows`) con la
+        precedencia definida en `src/unified.py`. Solo lectura. Si no hay lote
+        activo, lanza `NoActiveMigration` (no se ocultan fallos como vacío).
         """
+        empresa = str(company_id).strip().upper()
         with self._conectar() as conn:
             with conn.cursor() as cur:
-                if batch_id is None:
-                    cur.execute(
-                        "SELECT batch_id FROM active_migration WHERE singleton = TRUE"
-                    )
-                    fila = cur.fetchone()
-                    if not fila or fila[0] is None:
-                        raise NoActiveMigration("No hay un lote activo.")
-                    bid = str(fila[0])
-                else:
-                    bid = str(batch_id)
-                    self._estado_lote(cur, bid)
-
-                cur.execute(
-                    "SELECT source_row_number, payload FROM legacy_sheet_rows "
-                    "WHERE batch_id = %s AND sheet_name = %s AND company_id = %s "
-                    "ORDER BY source_row_number",
-                    (bid, sheet_name, company_id),
-                )
-                filas = [
-                    {"source_row_number": int(numero), "payload": payload}
-                    for numero, payload in cur.fetchall()
-                ]
+                bid = self._resolver_lote(cur, batch_id)
+                snapshot = self._filas_snapshot(cur, bid, sheet_name, empresa)
+                operativas = self._filas_operativas(cur, sheet_name, empresa)
         return {
             "batch_id": bid,
             "sheet_name": sheet_name,
-            "company_id": company_id,
-            "rows": filas,
+            "company_id": empresa,
+            "vista": "unificada",
+            "rows": vista_unificada(snapshot, operativas, empresa),
+        }
+
+    def _resolver_lote(self, cur, batch_id) -> str:
+        if batch_id is None:
+            cur.execute("SELECT batch_id FROM active_migration WHERE singleton = TRUE")
+            fila = cur.fetchone()
+            if not fila or fila[0] is None:
+                raise NoActiveMigration("No hay un lote activo.")
+            return str(fila[0])
+        bid = str(batch_id)
+        self._estado_lote(cur, bid)
+        return bid
+
+    def resumen_empresa(self, company_id: str, batch_id=None) -> dict[str, Any]:
+        """Indicadores mínimos del dashboard para una empresa del snapshot."""
+        empresa = str(company_id).strip().upper()
+        hojas = ("Vehiculos", "Conductores", "Inspecciones", "Mantenimientos",
+                 "Siniestros", "Actividades", "PESV")
+        with self._conectar() as conn:
+            with conn.cursor() as cur:
+                bid = self._resolver_lote(cur, batch_id)
+                estado = self._estado_lote(cur, bid)
+                por_hoja: dict[str, list[dict[str, Any]]] = {h: [] for h in hojas}
+                for hoja in hojas:
+                    snapshot = self._filas_snapshot(cur, bid, hoja, empresa)
+                    operativas = self._filas_operativas(cur, hoja, empresa)
+                    for fila in vista_unificada(snapshot, operativas, empresa):
+                        por_hoja[hoja].append(fila["payload"])
+                cur.execute(
+                    "SELECT max(imported_at) FROM legacy_sheet_rows "
+                    "WHERE batch_id = %s AND company_id = %s",
+                    (bid, empresa),
+                )
+                fila = cur.fetchone()
+                importado = fila[0].isoformat() if fila and fila[0] else None
+
+        agregados = resumir_empresa(por_hoja, hoy_utc())
+        return {
+            "batch_id": bid,
+            "company_id": empresa,
+            "vista": "unificada",
+            "escrituras_reflejadas": True,
+            "batch_status": estado,
+            "imported_at_max": importado,
+            "fecha_corte": hoy_utc().isoformat(),
+            **agregados,
+        }
+
+    def leer_filas_plataforma(
+        self, sheet_name: str, batch_id=None, limite: int = 100, offset: int = 0
+    ) -> dict[str, Any]:
+        """Lectura paginada multiempresa sobre la vista unificada."""
+        with self._conectar() as conn:
+            with conn.cursor() as cur:
+                bid = self._resolver_lote(cur, batch_id)
+                snapshot = self._filas_snapshot(cur, bid, sheet_name)
+                operativas = self._filas_operativas(cur, sheet_name)
+        filas = vista_unificada(snapshot, operativas)
+        filas.sort(
+            key=lambda f: (
+                f["company_id"],
+                0 if f["origin"] == "snapshot" else 1,
+                int(f["source_row_number"] or 0),
+                str(f["row_id"] or ""),
+            )
+        )
+        pagina = paginar(filas, offset, limite)
+        return {
+            "batch_id": bid,
+            "sheet_name": sheet_name,
+            "scope": "platform",
+            "vista": "unificada",
+            "limit": int(limite),
+            "offset": int(offset),
+            **pagina,
+        }
+
+    def aplicar_escrituras(
+        self, sheet_name: str, company_id: str, operaciones: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Aplica un lote de operaciones idempotentes sobre `operational_rows`.
+
+        Requiere las tablas aditivas `operational_rows` y `write_log`
+        (ver `sql/fase_c_writes.sql`). No toca el snapshot ni `active_migration`.
+        """
+        empresa = str(company_id).strip().upper()
+        resultados: list[dict[str, Any]] = []
+        aplicadas = 0
+
+        with self._conectar() as conn:
+            with conn.cursor() as cur:
+                for operacion in operaciones:
+                    operation_id = str(operacion["operation_id"])
+                    row_id = str(operacion["row_id"])
+                    op = str(operacion["op"])
+                    revision_esperada = operacion.get("expected_revision")
+                    payload = operacion.get("payload") or {}
+
+                    cur.execute(
+                        "SELECT revision, status FROM write_log WHERE operation_id = %s",
+                        (operation_id,),
+                    )
+                    previa = cur.fetchone()
+                    if previa is not None:
+                        resultados.append({
+                            "operation_id": operation_id,
+                            "status": "duplicate",
+                            "revision": int(previa[0]),
+                        })
+                        continue
+
+                    cur.execute(
+                        "SELECT revision, deleted_at FROM operational_rows "
+                        "WHERE sheet_name = %s AND company_id = %s AND row_id = %s",
+                        (sheet_name, empresa, row_id),
+                    )
+                    actual = cur.fetchone()
+
+                    def registrar(status: str, revision: int, detalle: str = "") -> None:
+                        # Solo las operaciones aplicadas entran al log: así un
+                        # conflicto o validación fallida no queda "quemado" y el
+                        # reintento con el mismo operation_id sigue siendo posible.
+                        if status == "applied":
+                            cur.execute(
+                                "INSERT INTO write_log (operation_id, sheet_name, company_id, "
+                                "row_id, op, revision, status) "
+                                "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                                (operation_id, sheet_name, empresa, row_id, op, revision, status),
+                            )
+                        resultado = {
+                            "operation_id": operation_id,
+                            "status": status,
+                            "revision": revision,
+                        }
+                        if detalle:
+                            resultado["detail"] = detalle
+                        resultados.append(resultado)
+
+                    if op == "insert":
+                        if actual is not None and actual[1] is None:
+                            registrar("conflict", int(actual[0]), "La fila ya existe.")
+                            continue
+                        revision = (int(actual[0]) + 1) if actual is not None else 1
+                        cur.execute(
+                            "INSERT INTO operational_rows (sheet_name, company_id, row_id, "
+                            "payload, revision, deleted_at, updated_at, updated_by) "
+                            "VALUES (%s, %s, %s, %s, %s, NULL, now(), %s) "
+                            "ON CONFLICT (sheet_name, company_id, row_id) DO UPDATE SET "
+                            "payload = EXCLUDED.payload, revision = EXCLUDED.revision, "
+                            "deleted_at = NULL, updated_at = now()",
+                            (sheet_name, empresa, row_id, Jsonb(payload), revision, "bridge"),
+                        )
+                        registrar("applied", revision)
+                        aplicadas += 1
+                        continue
+
+                    en_snapshot = False
+                    if actual is None or actual[1] is not None:
+                        # Registro histórico editado por primera vez: se admite
+                        # si existe en el snapshot vigente (revision implícita 1).
+                        try:
+                            bid_snapshot = self._resolver_lote(cur, None)
+                        except NoActiveMigration:
+                            bid_snapshot = None
+                        if bid_snapshot:
+                            cur.execute(
+                                "SELECT count(*) FROM legacy_sheet_rows WHERE batch_id = %s "
+                                "AND sheet_name = %s AND company_id = %s AND record_id = %s",
+                                (bid_snapshot, sheet_name, empresa, row_id),
+                            )
+                            coincidencias = int(cur.fetchone()[0])
+                            if coincidencias > 1:
+                                registrar(
+                                    "conflict",
+                                    0,
+                                    "Identificador ambiguo en el snapshot (duplicado): "
+                                    "solo lectura.",
+                                )
+                                continue
+                            en_snapshot = coincidencias == 1
+                        if not en_snapshot:
+                            registrar("conflict", 0, "La fila no existe.")
+                            continue
+
+                    revision_actual = 1 if actual is None else int(actual[0])
+                    if revision_esperada is not None and int(revision_esperada) != revision_actual:
+                        registrar(
+                            "conflict",
+                            revision_actual,
+                            f"revision {revision_actual} != {int(revision_esperada)}",
+                        )
+                        continue
+
+                    revision = revision_actual + 1
+
+                    if op == "update":
+                        if actual is None:
+                            cur.execute(
+                                "INSERT INTO operational_rows (sheet_name, company_id, "
+                                "row_id, payload, revision, updated_by) "
+                                "VALUES (%s, %s, %s, %s, %s, %s)",
+                                (sheet_name, empresa, row_id, Jsonb(payload), revision, "bridge"),
+                            )
+                        else:
+                            cur.execute(
+                                "UPDATE operational_rows SET payload = %s, revision = %s, "
+                                "updated_at = now() "
+                                "WHERE sheet_name = %s AND company_id = %s AND row_id = %s",
+                                (Jsonb(payload), revision, sheet_name, empresa, row_id),
+                            )
+                        registrar("applied", revision)
+                        aplicadas += 1
+                        continue
+
+                    if actual is None:
+                        cur.execute(
+                            "INSERT INTO operational_rows (sheet_name, company_id, row_id, "
+                            "payload, revision, deleted_at, updated_by) "
+                            "VALUES (%s, %s, %s, %s, %s, now(), %s)",
+                            (sheet_name, empresa, row_id, Jsonb({}), revision, "bridge"),
+                        )
+                    else:
+                        cur.execute(
+                            "UPDATE operational_rows SET deleted_at = now(), revision = %s, "
+                            "updated_at = now() "
+                            "WHERE sheet_name = %s AND company_id = %s AND row_id = %s",
+                            (revision, sheet_name, empresa, row_id),
+                        )
+                    registrar("applied", revision)
+                    aplicadas += 1
+
+            conn.commit()
+
+        return {
+            "sheet_name": sheet_name,
+            "company_id": empresa,
+            "applied": aplicadas,
+            "results": resultados,
         }
 
     def insertar_filas(

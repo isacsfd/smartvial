@@ -306,3 +306,82 @@ ejecutó ninguna prueba real contra Neon**. Falta confirmar en el entorno real:
 2. Definir `NEON_DATABASE_URL` y `BRIDGE_TOKEN` en Render y desplegar el servicio.
 3. Ejecutar una prueba controlada con un lote de staging y verificar
    `row_counts`/`checksum`, sin activar `active_migration` ni lecturas desde Neon.
+
+## Fase C (local, sin desplegar): resumen, plataforma y escrituras
+
+Esta versión local (`0.6.0`) agrega tres rutas. **No están desplegadas** y no se
+activó ninguna lectura/escritura en Apps Script.
+
+### `GET /summary/company/{company_id}?batch_id=`
+
+Indicadores mínimos del dashboard calculados solo desde el snapshot
+(`legacy_sheet_rows`), con la empresa autorizada. Devuelve:
+
+```json
+{
+  "batch_id": "...", "company_id": "EMPRESA1",
+  "snapshot": true, "escrituras_reflejadas": false,
+  "batch_status": "validated", "imported_at_max": "...", "fecha_corte": "YYYY-MM-DD",
+  "operacion": {"vehiculos": {...}, "conductores": {...}, "inspecciones": {...},
+                "mantenimientos": {...}, "siniestros": {...}},
+  "alertas": {"total": n, "criticas": n, "proximas": n, "detalle": [...]},
+  "filas_por_hoja": {"Vehiculos": n, ...}
+}
+```
+
+Reglas replicadas de Apps Script (normalización de estados y ventana de
+alertas de 30 días; ver `src/summary.py`). Códigos: `409` sin lote activo,
+`404` lote inexistente, `503` error de base.
+
+**Bloqueo antes de activar:** la equivalencia exacta con
+`obtenerDatosInicioSmartVial` debe validarse con datos reales (formatos de
+fecha del payload frente a `parseFechaISO_` y zona horaria de `fecha_corte`).
+El resumen se marca `snapshot: true` / `escrituras_reflejadas: false`: no
+presenta el snapshot como dato actualizado ni asume escrituras de Sheets.
+
+### `GET /reads/{sheet_name}?scope=platform&limit=&offset=`
+
+Lectura paginada multiempresa para paneles administrativos. Incluye
+`company_id` por fila, `total` y `next_offset` (máx. 500 por página). Sin
+`scope`, la ruta sigue siendo por empresa y **nunca** devuelve filas de otras
+empresas. `Empresas` y `Usuarios` se rechazan (`400`). La autorización por rol
+(superadministrador) se valida en Apps Script antes de llamar; el puente solo
+acepta llamadas autenticadas con el token de servicio.
+
+### `POST /writes/{sheet_name}`
+
+Escrituras idempotentes sobre las tablas **aditivas** `operational_rows` y
+`write_log` (DDL en `sql/fase_c_writes.sql`, no ejecutado). Cuerpo:
+
+```json
+{"company_id": "EMPRESA1",
+ "operations": [{"operation_id": "uuid", "op": "insert|update|delete",
+                 "row_id": "V1", "expected_revision": 1, "payload": {...}}]}
+```
+
+Respuesta por operación: `applied | duplicate | conflict | invalid`, con
+`revision`. Semántica: `operation_id` idempotente; `expected_revision`
+(concurrencia optimista); `delete` suave (`deleted_at`, `revision+1`); el
+payload reemplaza la fila; `payload.ID_EMPRESA` debe coincidir con
+`company_id`; lote máximo 200 operaciones; `Empresas`/`Usuarios` no admiten
+escritura (`400`). Errores parciales explícitos: una operación inválida no
+bloquea las demás y el orden de `results` respeta el de la solicitud.
+
+### Requisitos de migración de datos
+
+1. Aplicar `sql/fase_c_writes.sql` (tablas nuevas) — **requiere autorización**.
+2. Cargar el snapshot validado en `operational_rows` (copia batch → tabla,
+   `row_id` = columna ID de cada hoja, `company_id` del payload) y reconciliar
+   contra Sheets (`verificar_lote.py` como semilla).
+3. Validar equivalencia del resumen y de los agregados antes de que Apps
+   Script use `/summary`.
+4. Habilitar `/writes` en el outbox (`SMARTVIAL_PG_WRITES_ENABLED`) solo
+   cuando 1–3 estén completos y probados; hasta entonces el outbox queda
+   PENDIENTE sin pérdida.
+
+### Pendientes/bloqueos reconocidos
+
+- Endpoint **no desplegado**: sin deploy en Render, ningún cliente puede usarlo.
+- `/summary` y `/writes` requieren el DDL y la carga inicial (no aplicados).
+- Equivalencia de agregados y formatos de fecha: pendiente de validación real.
+- `Empresas`/`Usuarios` siguen en Sheets (autenticación y paneles).

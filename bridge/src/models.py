@@ -37,6 +37,23 @@ class FinalizeRequest(BaseModel):
     client_checksum: Optional[str] = Field(default=None, max_length=128)
 
 
+class WriteOperationIn(BaseModel):
+    """Operación de escritura idempotente sobre `operational_rows`."""
+
+    operation_id: UUID
+    op: str = Field(pattern="^(insert|update|delete)$")
+    row_id: str = Field(min_length=1, max_length=256)
+    expected_revision: Optional[int] = Field(default=None, ge=1)
+    mode: Optional[str] = Field(default=None, pattern="^(soft)$")
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class WritesRequest(BaseModel):
+    company_id: str = Field(min_length=1, max_length=256)
+    client: Optional[dict[str, Any]] = None
+    operations: list[WriteOperationIn] = Field(min_length=1)
+
+
 def validar_payload(payload: dict[str, Any], settings: Settings) -> Optional[str]:
     """Devuelve un mensaje de error o None si el payload es válido."""
     if not isinstance(payload, dict):
