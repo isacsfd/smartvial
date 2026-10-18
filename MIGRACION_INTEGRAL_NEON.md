@@ -210,7 +210,7 @@ revisión humana); Sheets conserva el dato aunque Neon no confirme.
 | Estado | Módulo | Evidencia / nota |
 |---|---|---|
 | **Integrado y probado (fixtures)** | Vehículos (`guardarVehiculo`) | `escritura_integracion.test.mjs`: disabled/confirmed/rejected/pending/reintento/update |
-| **Integrado a nivel de persistencia; propagación pendiente** | Inspecciones, Mantenimientos, Siniestros (vía `guardarRegistroOperacion_`) | 7 pruebas nuevas: id intacto, op insert/update, empresa de sesión, confirmed y pending+outbox. Falta anexar `sincronizacion` en las respuestas de `guardarInspeccion/Mantenimiento/Siniestro` (el resultado queda en `SMARTVIAL_ULTIMA_SINCRONIZACION_`) |
+| **Integrado y probado (fixtures)** | Inspecciones, Mantenimientos, Siniestros (vía `guardarRegistroOperacion_`) | Persistencia (7 pruebas) + **propagación `sincronizacion` en las tres respuestas** (contrato de retorno intacto; pruebas estáticas 33/33 en total). La mecánica disabled/confirmed/rejected/pending está probada en el helper y en Vehículos |
 | **Parcial (depende de Sheets)** | Conductores, Actividades, Documentos, EvaluacionesIA, PESV, Fase 0, Paso 5, Diagnósticos | Escritores localizados; requieren mapear `datos`→headers para payload antes de conectar (no se fuerza contrato incompatible) |
 | **Dependiente de Sheets por diseño** | `Empresas`, `Usuarios` (auth), paneles de plataforma | Excluidos del CRUD del puente; permanecen en Sheets |
 | **Operaciones compuestas pendientes** | Paso 5 (`crearNuevaVersionPaso5`, `consolidarPaso5Diagnostico`, lotes de colaboradores), Fase 0 (`guardarRespuestasFase0Lote_`), Documentos (`marcarVersionesPrevias_`) | Escriben varias filas/hojas; requieren lote multi-operación y flujo recuperable (parciales registrados por operación) |
