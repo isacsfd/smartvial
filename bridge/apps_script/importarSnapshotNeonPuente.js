@@ -193,7 +193,7 @@ function importarSnapshotNeonPuente(opciones) {
         const idEmpresa = indiceEmpresa === undefined ? "" : String(fila[indiceEmpresa] || "").trim().toUpperCase();
         filas.push({
           source_row_number: inicio + posicion,
-          record_id: idRegistro || null,
+          record_id: recordIdPuentePorTipo_(nombreHoja, objeto, idRegistro),
           company_id: idEmpresa || null,
           payload: objeto
         });
@@ -288,4 +288,29 @@ function llamarPuenteSmartVial_(url, token, metodo, ruta, cuerpo) {
     throw error;
   }
   return json || {};
+}
+
+/*
+ * Identidad determinista por tipo para `Diagnosticos` (Fase 0):
+ *   INICIAL      -> ID_DIAGNOSTICO
+ *   INICIAL_ITEM -> ID_DIAGNOSTICO:CODIGO_CRITERIO
+ * Filas sin identidad/tipo reconocible devuelven null (solo lectura; se
+ * reportan por la auditoría de identidad). Las demás hojas no se alteran.
+ */
+function recordIdPuentePorTipo_(nombreHoja, payload, idRegistro) {
+  const registro = String(idRegistro || "").trim();
+  if (String(nombreHoja) !== "Diagnosticos") {
+    return registro || null;
+  }
+  const datos = payload || {};
+  const tipo = String(datos.TIPO || "").trim().toUpperCase();
+  if (tipo === "INICIAL") {
+    return registro || null;
+  }
+  if (tipo === "INICIAL_ITEM") {
+    const criterio = String(datos.CODIGO_CRITERIO || "").trim();
+    if (!registro || !criterio) return null;
+    return registro + ":" + criterio;
+  }
+  return null;
 }
