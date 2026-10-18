@@ -1,0 +1,39 @@
+{
+  "total_filas": 4,
+  "conteos_por_tipo": {
+    "INICIAL": 1,
+    "INICIAL_ITEM": 3
+  },
+  "rechazadas": [
+    {
+      "indice": 3,
+      "tipo": "INICIAL_ITEM",
+      "motivo": "CODIGO_CRITERIO ausente en INICIAL_ITEM"
+    }
+  ],
+  "identidad_antigua_compartida": [
+    {
+      "company_id": "EMPRESA1",
+      "record_id": "D1",
+      "filas": 3,
+      "indices": [
+        0,
+        1,
+        2
+      ]
+    }
+  ],
+  "claves_nuevas_unicas": 3,
+  "colisiones_clave_nueva": [],
+  "conflictos_con_operational_rows": [],
+  "unica_por_hoja_empresa": true,
+  "decision_manual_requerida": true,
+  "plan_ejecucion": [
+    "1) Revisar este informe y resolver manualmente rechazadas y colisiones en origen.",
+    "2) Aplicar la transformación en el importador (ya integrada localmente, commit 9cd2339).",
+    "3) Crear un lote nuevo EXCLUSIVO de Diagnosticos (no reescribir lotes históricos).",
+    "4) Importar solo esa hoja y volver a ejecutar esta auditoría sobre el lote nuevo.",
+    "5) Comparar con operational_rows y decidir conflictos uno a uno (sin resolución automática).",
+    "6) Validar con PostgreSQL real y solo entonces integrar adaptadores GAS de Fase 0."
+  ]
+}
