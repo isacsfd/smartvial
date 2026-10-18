@@ -16,7 +16,7 @@ orígenes de algunos valores) · **BLOQUEADO** (sin contrato seguro).
 | Inspecciones | `guardarInspeccion` → `guardarRegistroOperacion_` | Inspecciones | **MAPEADO + INTEGRADO** | payload = `campos` del helper + ID/ID_EMPRESA; propagación en la respuesta |
 | Mantenimientos | `guardarMantenimiento` → helper | Mantenimientos | **MAPEADO + INTEGRADO** | ídem |
 | Siniestros | `guardarSiniestro` → helper | Siniestros | **MAPEADO + INTEGRADO** | ídem |
-| Conductores | `guardarConductor` | Conductores | **PARCIAL** | encabezados verificados; falta confirmar el origen exacto de 1:1 campos→`datos` (p. ej. `LICENCIA` vs `datos.licencia`) |
+| Conductores | `guardarConductor` | Conductores | **MAPEADO + INTEGRADO** | mapeo 1:1 extraído del código real (`DOCUMENTO`←`datos.documento`, `APELLIDOS`←`datos.apellidos`, `LICENCIA`←`datos.licencia`, `LICENCIA_VENCE`←`convertirFechaEntradaOperacion_(datos.licenciaVence)`, `CORREO`←`normalizarCorreo_(datos.correo)`, `ESTADO`←`normalizarEstadoConductor_`); propagación en la respuesta; 7 pruebas (encabezados exactos sin campos extra, empresa de sesión, confirmed, pending+outbox) |
 | Actividades | `guardarActividad` | Actividades | **PARCIAL** | encabezados verificados; falta leer el bloque `campos` del escritor |
 | Documentos | `registrarDocumento_`, `actualizarDocumento_`, `marcarVersionesPrevias_` | Documentos | **PARCIAL / COMPUESTO** | versionado (`ES_VERSION_ACTUAL`) + historial asociado |
 | EvaluacionesIA | `guardarEvaluacionIA_` | EvaluacionesIA | **PARCIAL** | encabezados verificados; falta bloque `campos` |
